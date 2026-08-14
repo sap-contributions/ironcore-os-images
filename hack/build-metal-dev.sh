@@ -91,11 +91,37 @@ STUB_PATH="usr/lib/systemd/boot/efi/${STUB_NAME}"
 tar -xf "$TMPDIR/${ASSET_BASE}.tar" -C "$TMPDIR" "$STUB_PATH"
 EFI_STUB="$TMPDIR/$STUB_PATH"
 
-echo "Building initrd-uki (embedding squashfs into initrd)"
+echo "Building initrd-uki (embedding squashfs and ignition stub into initrd)"
 cp "$TMPDIR/initrd" "$TMPDIR/initrd-uki"
 (cd "$TMPDIR" && echo root.squashfs | cpio -H newc -o | xz --check=crc32) >> "$TMPDIR/initrd-uki"
 
-CMDLINE="initrd=initrd gl.ovl=/:tmpfs gl.live=1 ip=any console=ttyS0,115200 console=tty0 earlyprintk=ttyS0,115200 consoleblank=0 ignition.firstboot=1 ignition.config.url=http://boot.onmetal.de:8083/ignition ignition.config.url.append.uuid=true ignition.platform.id=metal"
+# Ignition cannot set HTTP headers when fetching ignition.config.url from the
+# kernel cmdline, but the metaldata service requires the "Metadata-Flavor:
+# IronCore Metal" header. Ship a stub user.ign in the initrd instead: it is
+# picked up by ignition's system provider from /usr/lib/ignition/user.ign
+# (distro SystemConfigDir; /etc/ignition is never read) and its config.merge
+# entry fetches the actual config from metaldata with the header attached.
+mkdir -p "$TMPDIR/ignition-stub/usr/lib/ignition"
+cat > "$TMPDIR/ignition-stub/usr/lib/ignition/user.ign" <<EOF
+{
+  "ignition": {
+    "version": "3.4.0",
+    "config": {
+      "merge": [{
+        "source": "http://metaldata.ironcore.dev/v1/user-data/ignition",
+        "httpHeaders": [{"name": "Metadata-Flavor", "value": "IronCore Metal"}]
+      }]
+    }
+  }
+}
+EOF
+# List entries explicitly. The kernel initramfs unpacker silently skips
+# files whose parent directory has no entry in the archive, so usr/lib/ignition
+# must be listed. Do NOT list already-existing dirs (usr, usr/lib, .):
+# the unpacker chowns/chmods every dir entry, mutating the running initramfs.
+(cd "$TMPDIR/ignition-stub" && printf '%s\n' usr/lib/ignition usr/lib/ignition/user.ign | cpio -H newc -o) >> "$TMPDIR/initrd-uki"
+
+CMDLINE="initrd=initrd gl.ovl=/:tmpfs gl.live=1 ip=any console=ttyS0,115200 console=tty0 earlyprintk=ttyS0,115200 consoleblank=0 ignition.firstboot=1 ignition.platform.id=metal"
 
 echo "Building UKI"
 ukify build \
